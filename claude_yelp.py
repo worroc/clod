@@ -745,8 +745,8 @@ class SessionManager:
     def _decode_project_path(self, encoded_name: str) -> str:
         """Decode Claude's encoded project path back to actual filesystem path.
 
-        Claude encodes paths like /home/ilya.levin/dev/project as:
-        -home-ilya-levin-dev-project (dots and slashes become dashes)
+        Claude encodes paths like /anvil/project as:
+        -anvil-project (dots and slashes become dashes)
 
         We need to decode this back, handling mixed dots and dashes in names
         like healthshield-146457-8.6.10.x-ocie-fix-db-id.
@@ -841,7 +841,7 @@ class SessionManager:
                     continue
 
                 # Decode project path
-                # e.g., -home-ilya-levin-dev-devops -> /home/ilya.levin/dev/devops
+                # e.g., -anvil-devops -> /anvil/devops
                 project_path = self._decode_project_path(project_dir.name)
                 _debug_log(f"  Project: {project_dir.name} -> {project_path}")
 

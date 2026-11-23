@@ -114,7 +114,7 @@ screen (`ctrl+k`) always shows the keys that are actually active.
 Install in development/editable mode:
 
 ```bash
-cd ~/dev/claude-yelp
+cd /anvil/claude-yelp
 uv sync
 ```
 
