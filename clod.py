@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Claude Yelp - A terminal-based session manager for Claude Code CLI
+clod - A terminal-based session manager for Claude Code CLI
 """
 
 import functools
@@ -76,9 +76,22 @@ CURRENT_MATCH_STYLE = "bold black on bright_yellow"
 # How much of a collapsed tool block is shown on its one line
 TOOL_PREVIEW_CHARS = 80
 
-CONFIG_PATH = Path(
-    os.environ.get("CLAUDE_YELP_CONFIG", Path.home() / ".config" / "claude-yelp" / "config")
-)
+# Where the config lived before the project was renamed from claude-yelp
+LEGACY_CONFIG_PATH = Path.home() / ".config" / "claude-yelp" / "config"
+
+
+def _config_path() -> Path:
+    """The shortcut config. The old path is still read until a new one exists."""
+    override = os.environ.get("CLOD_CONFIG")
+    if override:
+        return Path(override)
+    path = Path.home() / ".config" / "clod" / "config"
+    if not path.exists() and LEGACY_CONFIG_PATH.exists():
+        return LEGACY_CONFIG_PATH
+    return path
+
+
+CONFIG_PATH = _config_path()
 
 # The one place shortcuts are defined: section, action, default keys, description.
 # The key bindings, the help screen and the config file all come from this table.
@@ -142,7 +155,7 @@ KEYMAP = (
 FOOTER_ACTIONS = frozenset({"new_session", "copy_session_command", "show_help", "escape", "quit"})
 
 CONFIG_TEMPLATE = """\
-# claude-yelp configuration
+# clod configuration
 #
 # One shortcut per line:
 #
@@ -330,7 +343,7 @@ HELP_CLOSE_KEYS = keys_for_action(APP_BINDINGS, "show_help", "escape", "quit")
 
 __version__ = "0.1.0"
 
-DEBUG_LOG_FILE = os.path.join(tempfile.gettempdir(), "claude-yelp-debug.log")
+DEBUG_LOG_FILE = os.path.join(tempfile.gettempdir(), "clod-debug.log")
 DEBUG_ENABLED = False
 
 # Filesystems that can block forever when the server is gone.
@@ -1767,11 +1780,11 @@ class HelpScreen(ModalScreen):
         event.prevent_default()
 
 
-class ClaudeYelpApp(App):
+class ClodApp(App):
     """Main application"""
 
     ALLOW_SELECT = True
-    TITLE = f"Claude Yelp {__version__}"
+    TITLE = f"clod {__version__}"
 
     CSS = """
     Screen {
@@ -3236,14 +3249,14 @@ def main():
     from datetime import datetime
 
     parser = argparse.ArgumentParser(
-        description="Claude Yelp - Session manager for Claude CLI",
+        description="clod - Session manager for Claude CLI",
         epilog="Examples: clod, clod +10, clod 'my-tag', clod -t 'temp-tag', clod -d abc12345",
     )
     parser.add_argument(
         "--version", action="version", version=__version__, help="Print the version and exit"
     )
     parser.add_argument(
-        "--debug", action="store_true", help="Enable debug logging to /tmp/claude-yelp-debug.log"
+        "--debug", action="store_true", help="Enable debug logging to /tmp/clod-debug.log"
     )
     parser.add_argument(
         "-d", "--delete", metavar="SESSION_ID", help="Delete a session by ID (supports partial match)"
@@ -3263,11 +3276,11 @@ def main():
     args = parser.parse_args()
 
     # Enable debug logging if --debug flag is passed or env var is set
-    if args.debug or os.environ.get("CLAUDE_YELP_DEBUG", "").lower() in ("1", "true", "yes"):
+    if args.debug or os.environ.get("CLOD_DEBUG", "").lower() in ("1", "true", "yes"):
         DEBUG_ENABLED = True
         with open(DEBUG_LOG_FILE, "w") as f:
-            source = "--debug flag" if args.debug else "CLAUDE_YELP_DEBUG env"
-            f.write(f"=== claude-yelp started at {datetime.now().isoformat()} ({source}) ===\n")
+            source = "--debug flag" if args.debug else "CLOD_DEBUG env"
+            f.write(f"=== clod started at {datetime.now().isoformat()} ({source}) ===\n")
         _debug_log("Debug logging enabled")
 
     if args.write_config:
@@ -3320,8 +3333,8 @@ def main():
         _debug_log(f"Error creating SessionManager: {e}")
         raise
     _debug_log("SessionManager created")
-    app = ClaudeYelpApp(session_manager, initial_session_number=initial_session_number)
-    _debug_log("ClaudeYelpApp created, about to run()")
+    app = ClodApp(session_manager, initial_session_number=initial_session_number)
+    _debug_log("ClodApp created, about to run()")
     result = app.run()
     _debug_log(f"App finished, result={result}")
 

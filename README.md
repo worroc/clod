@@ -1,10 +1,10 @@
-# Claude Yelp
+# clod
 
 A terminal-based session manager for Claude Code CLI. Browse and manage your Claude sessions with a simple two-panel interface built using Python and Textual.
 
 ## Overview
 
-Claude Yelp provides a TUI (Text User Interface) for managing Claude Code CLI sessions. It scans your local Claude session storage, displays them in an organized list, and allows you to browse conversation threads, tag sessions for easy identification, and quickly resume any session.
+clod provides a TUI (Text User Interface) for managing Claude Code CLI sessions. It scans your local Claude session storage, displays them in an organized list, and allows you to browse conversation threads, tag sessions for easy identification, and quickly resume any session.
 
 ## Features
 
@@ -24,7 +24,7 @@ Claude Yelp provides a TUI (Text User Interface) for managing Claude Code CLI se
 - **Resizable panels**: Adjust panel widths with keyboard shortcuts
 - **Vim-style navigation**: `gg`, `G`, `/`, `n`, `N`, `:` command mode
 - **Temporary sessions**: Create sessions that are auto-deleted on exit (`-t` flag)
-- **Configurable shortcuts**: Rebind any key in `~/.config/claude-yelp/config`
+- **Configurable shortcuts**: Rebind any key in `~/.config/clod/config`
 
 ## Keyboard Shortcuts
 
@@ -73,7 +73,7 @@ These are the defaults. See [Configuration](#configuration) to change them.
 
 ## Configuration
 
-Shortcuts can be changed in `~/.config/claude-yelp/config`. The format follows
+Shortcuts can be changed in `~/.config/clod/config`. The format follows
 Ghostty: one `keybind` line per shortcut.
 
 ```
@@ -97,7 +97,7 @@ Create the file with every action listed as comments:
 clod --write-config
 ```
 
-Set `CLAUDE_YELP_CONFIG` to use a different path. Bad lines are reported on
+Set `CLOD_CONFIG` to use a different path. Bad lines are reported on
 startup and skipped, so a typo never stops the tool from running. The help
 screen (`ctrl+k`) always shows the keys that are actually active.
 
@@ -114,7 +114,7 @@ screen (`ctrl+k`) always shows the keys that are actually active.
 Install in development/editable mode:
 
 ```bash
-cd /anvil/claude-yelp
+cd /anvil/clod
 uv sync
 ```
 
@@ -130,7 +130,8 @@ This will:
 ./install.sh
 ```
 
-This installs `claude-yelp` as a uv tool and creates a `clod` alias in `~/.local/bin/`.
+This installs `clod` as a uv tool in `~/.local/bin/`. It also removes an old
+`claude-yelp` install and its `clod` symlink.
 
 ## Usage
 
@@ -152,8 +153,8 @@ clod -t scratch   # Create a temporary session (deleted on exit)
 ### Other options
 
 ```bash
-clod --debug          # Enable debug logging to /tmp/claude-yelp-debug.log
-clod --write-config   # Create ~/.config/claude-yelp/config
+clod --debug          # Enable debug logging to /tmp/clod-debug.log
+clod --write-config   # Create ~/.config/clod/config
 clod --version        # Print the version and exit
 clod --help           # Show help
 ```
@@ -170,14 +171,14 @@ bump2version minor    # 0.1.0 -> 0.2.0
 bump2version major    # 0.1.0 -> 1.0.0
 ```
 
-That updates `pyproject.toml`, `claude_yelp.py` and `.bumpversion.cfg`,
+That updates `pyproject.toml`, `clod.py` and `.bumpversion.cfg`,
 commits the change and tags it.
 
 ## Project Structure
 
 ```
-claude-yelp/
-├── claude_yelp.py          # Main application (~1000 lines)
+clod/
+├── clod.py          # Main application (~1000 lines)
 ├── pyproject.toml          # Project configuration and dependencies
 ├── install.sh              # Global install script
 ├── uninstall.sh            # Uninstall script
@@ -240,7 +241,7 @@ Displays the conversation thread for selected session:
 - Supports search term highlighting
 - Scrollable with keyboard navigation
 
-#### 5. `ClaudeYelpApp` Class (App)
+#### 5. `ClodApp` Class (App)
 Main Textual application with two-panel layout:
 
 ```
@@ -262,7 +263,7 @@ Main Textual application with two-panel layout:
 1. **Startup:**
    ```
    main() -> SessionManager() -> _discover_sessions() -> builds Session objects
-   -> ClaudeYelpApp(session_manager) -> compose() -> mounts widgets
+   -> ClodApp(session_manager) -> compose() -> mounts widgets
    -> on_mount() -> SessionList._populate() -> displays sessions
    ```
 
@@ -323,7 +324,7 @@ Main Textual application with two-panel layout:
 - Check that `~/.claude/projects/` exists and contains session files
 - Verify session files are `.jsonl` format
 - Check file permissions (read access required)
-- Run with `--debug` and check `/tmp/claude-yelp-debug.log`
+- Run with `--debug` and check `/tmp/clod-debug.log`
 
 ### Tags not persisting
 
