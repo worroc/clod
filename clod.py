@@ -3,6 +3,7 @@
 clod - A terminal-based session manager for Claude Code CLI
 """
 
+import bisect
 import functools
 import json
 import os
@@ -12,18 +13,23 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from textual.app import App, ComposeResult
-from rich.console import Console as RichConsole
+from rich._wrap import divide_line
+from rich.cells import cell_len
 from rich.text import Text as RichText
 from textual import keys as textual_keys
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.keys import format_key
+from textual.geometry import Region, Size
 from textual.screen import ModalScreen
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
 from textual.widgets import Footer, Header, Input, ListItem, ListView, Static
 
 # Raw content-block types that carry tool calls and their output
@@ -31,7 +37,15 @@ TOOL_USE_TYPES = frozenset({"tool_use", "server_tool_use"})
 TOOL_RESULT_TYPES = frozenset({"tool_result", "server_tool_result", "advisor_tool_result"})
 # The left column that carries the cursor mark
 GUTTER_BLANK = "  "
-CURSOR_STYLE = "on yellow"
+# Black text, so a fold marker under the cursor stays visible
+CURSOR_STYLE = "bold black on yellow"
+# Two presses of j or k closer than MAX seconds jump to the next heading.
+# Presses closer than MIN come from a held key repeating, not from a tap.
+CHORD_SECONDS = 0.5  # j/k then n within this time: jump to the next/previous heading
+# How long a message stays at the right of the shortcut bar, in seconds
+STATUS_SECONDS = 5
+# The cursor while the thread pane is not focused: still there, but quiet
+CURSOR_STYLE_IDLE = "on grey35"
 # What a line that can be opened looks like in the gutter
 FOLD_CLOSED = "▸ "
 FOLD_OPEN = "▾ "
@@ -75,6 +89,19 @@ FOLD_ROLES = frozenset({"turn", "chain", "tool_use", "tool_result", "thinking"})
 CURRENT_MATCH_STYLE = "bold black on bright_yellow"
 # How much of a collapsed tool block is shown on its one line
 TOOL_PREVIEW_CHARS = 80
+# Thread layouts kept, so going back to a session or a fold state is instant
+LAYOUT_CACHE_SIZE = 16
+# Drawn screen rows kept; the cache is dropped when it grows past this
+ROW_CACHE_SIZE = 4000
+# Tool output may hold tabs and terminal control codes. On screen a tab
+# becomes spaces and control codes are dropped, so they cannot break the view.
+TAB_SIZE = 4
+# U+0085, U+2028 and U+2029 also break lines in str.splitlines(), which mouse
+# selection uses, so they would shift every line below them.
+CONTROL_CHARS = {
+    code: None
+    for code in (*range(0x00, 0x09), *range(0x0B, 0x20), 0x7F, 0x85, 0x2028, 0x2029)
+}
 
 # Where the config lived before the project was renamed from claude-yelp
 LEGACY_CONFIG_PATH = Path.home() / ".config" / "claude-yelp" / "config"
@@ -101,12 +128,14 @@ KEYMAP = (
         (
             ("move_up", ("up",), "Move up / scroll thread up"),
             ("move_down", ("down",), "Move down / scroll thread down"),
-            ("page_up", ("pageup",), "Page up"),
-            ("page_down", ("pagedown",), "Page down"),
+            ("vim_up", ("k",), "Move up; k then n: previous User/Assistant heading"),
+            ("vim_down", ("j",), "Move down; j then n: next User/Assistant heading"),
+            ("page_up", ("pageup", "ctrl+b"), "Page up"),
+            ("page_down", ("pagedown", "ctrl+f"), "Page down"),
             ("go_to_top", ("g",), "Go to top (press twice)"),
             ("go_to_bottom", ("G",), "Go to bottom"),
-            ("focus_left", ("left",), "Focus session list"),
-            ("focus_right", ("right",), "Focus thread"),
+            ("focus_left", ("left", "h"), "Focus session list"),
+            ("focus_right", ("right", "l"), "Focus thread"),
             ("resize_left", ("shift+left",), "Make session list narrower"),
             ("resize_right", ("shift+right",), "Make session list wider"),
         ),
@@ -115,6 +144,7 @@ KEYMAP = (
         "Sessions",
         (
             ("copy_session_command", ("r",), "Resume selected session"),
+            ("fork_session", ("f",), "Fork selected session (asks for an optional name)"),
             ("tag_session", ("t", "f2"), "Tag session"),
             ("delete_session", ("d",), "Delete session"),
             ("export_session", ("e",), "Export session to markdown"),
@@ -127,7 +157,7 @@ KEYMAP = (
         "Search",
         (
             ("search_mode", ("/",), "Search sessions (left) or thread (right)"),
-            ("search_next", ("n",), "Next match"),
+            ("search_next", ("n",), "Next match; after j/k: next/previous heading"),
             ("search_prev", ("N", "p"), "Previous match"),
             ("command_mode", (":",), "Command mode (number jumps to session)"),
         ),
@@ -135,8 +165,12 @@ KEYMAP = (
     (
         "Thread",
         (
-            ("toggle_user_only", ("u",), "Show only user messages"),
+            ("toggle_user_only", ("u",), "Fold every agent turn to its heading"),
             ("toggle_tool_output", ("o",), "Open/close the chain or step at the cursor"),
+            ("next_heading", ("ctrl+down",), "Jump to the next User/Assistant heading"),
+            ("prev_heading", ("ctrl+up",), "Jump to the previous User/Assistant heading"),
+            ("fold_open", ("ctrl+right",), "Open the closed block at the cursor"),
+            ("fold_close", ("ctrl+left",), "Close the open block around the cursor"),
             ("copy_thread", ("c",), "Copy thread as markdown"),
             ("yank", ("y",), "Yank selected text"),
         ),
@@ -279,7 +313,7 @@ def build_bindings(config=None) -> List[Binding]:
 
 QUIT_COMMANDS = frozenset({"q", "q!", "quit", "exit"})
 # What TAB offers after ':'
-COMMANDS = ("export", "export full", "quit")
+COMMANDS = ("export", "export full", "fork", "restore", "quit")
 
 
 def complete_command(typed: str):
@@ -1100,13 +1134,6 @@ class SessionList(ListView):
         return None
 
 
-class ThreadContent(Static):
-    """Content widget for thread view - allows text selection"""
-
-    ALLOW_SELECT = True
-    can_focus = True
-
-
 def _runs(blocks: List[Dict]):
     """Split the thread into turns: which blocks share one heading"""
     runs = []
@@ -1142,26 +1169,29 @@ def _answer_index(blocks: List[Dict], first: int, last: int) -> int:
 
 
 class ThreadBuilder:
-    """Collects the thread as styled pieces, plain text and block regions at once.
+    """Collects the thread as styled lines, plain text and block regions at once.
 
     One pass gives three things that must agree: the string search runs on, the
-    styled text the pane draws, and the line range each block occupies.
+    styled lines the pane draws, and the line range each block occupies.
     """
 
     def __init__(self, gutter: bool = True):
+        # The gutter is only drawn on screen, so it also says the text is for
+        # the screen: tabs and control codes are cleaned there, not in exports.
         self.gutter = gutter
-        self.pieces = []  # (text, style) for the styled render
-        self.plain = []  # the same text, unstyled
+        self.lines = []  # per line: [(text, style), ...] for the styled render
+        self.plain_lines = []  # the same lines, unstyled
         self.line = 0  # lines written so far
         self.chars = 0  # characters written so far
         self.line_offsets = []  # where each line starts in the text
         self.regions = []  # (first_line, last_line, fold key, role)
+        self.row_maps = {}  # width -> (screen row of each line, total rows)
+        self.agent_turns = set()  # fold keys of the agent's turns
 
     def _add(self, text: str, style: str = ""):
         if not text:
             return
-        self.pieces.append((text, style))
-        self.plain.append(text)
+        self.lines[-1].append((text, style))
         self.chars += len(text)
 
     def add_lines(self, text: str, style: str = "", marker: str = ""):
@@ -1170,12 +1200,16 @@ class ThreadBuilder:
         The gutter is two columns wide. It carries the fold marker of the first
         line, and it is the strip that lights up under the cursor.
         """
+        if self.gutter:
+            text = text.expandtabs(TAB_SIZE).translate(CONTROL_CHARS)
         for offset, line in enumerate(text.split("\n")):
             self.line_offsets.append(self.chars)
+            self.lines.append([])
             if self.gutter:
                 self._add(marker if (marker and offset == 0) else GUTTER_BLANK, FOLD_STYLE)
             self._add(line, style)
-            self._add("\n")
+            self.plain_lines.append("".join(piece for piece, _ in self.lines[-1]))
+            self.chars += 1  # the newline
             self.line += 1
 
     def region(self, key, role: str):
@@ -1183,7 +1217,9 @@ class ThreadBuilder:
         return _BlockRegion(self, key, role)
 
     def text(self) -> str:
-        return "".join(self.plain)
+        if not self.plain_lines:
+            return ""
+        return "\n".join(self.plain_lines) + "\n"
 
 
 class _BlockRegion:
@@ -1204,10 +1240,22 @@ class _BlockRegion:
         return False
 
 
-class ThreadView(ScrollableContainer):
-    """View for displaying conversation thread - allows text selection"""
+class ThreadView(ScrollView, can_focus=True):
+    """View for displaying conversation thread - allows text selection.
+
+    Only the rows on screen are drawn. A long session has tens of thousands of
+    lines; drawing them all on every key press made the pane unusable.
+    """
 
     ALLOW_SELECT = True
+
+    DEFAULT_CSS = """
+    ThreadView {
+        overflow-x: hidden;
+        /* Always there, so the text width never changes under the row count */
+        overflow-y: scroll;
+    }
+    """
 
     BINDINGS = [
         Binding("up", "scroll_up", "Scroll Up", priority=True),
@@ -1220,52 +1268,88 @@ class ThreadView(ScrollableContainer):
         super().__init__(*args, **kwargs)
         self.session_manager = session_manager
         self.current_session: Optional[Session] = None
-        self._pending_update: Optional[Session] = None
         # Blocks opened one at a time from the cursor
         self.expanded_blocks = set()
         self.cursor_line: int = 0
-        # What the pane currently shows, so the same render is not repeated
-        self._rendered_state = None
         self._last_args = None
         self.rendered_text = ""
         self.block_regions = []
-        self._rows_key = None
-        self._row_starts = []
+        # The thread as laid out now, and recent ones to go back to
         self._layout_key = None
-        self._layout = None
+        self._layout: Optional[ThreadBuilder] = None
+        self._layouts: Dict = {}
+        # Highlight drawn over the layout
+        self._highlight_term = ""
+        self._highlight_re = None
+        self._current_match = None
+        # Screen rows: where each line starts once long lines wrap
+        self._rows_key = None
+        self._row_starts: List[int] = []
+        self._row_total = 0
+        self._breaks: Dict[int, List[int]] = {}
+        self._row_cache: Dict = {}
+        # The last styled line: the rows of one long line share it
+        self._line_cache = None
 
     # ------------------------------------------------------------------ rows
 
     def content_width(self) -> int:
         """How wide the text is drawn, in characters"""
-        try:
-            content = self.query_one("#thread-content", ThreadContent)
-        except Exception:
-            return 80
-        return max(20, content.container_size.width or content.size.width or 80)
+        width = self.scrollable_content_region.width or self.size.width
+        return max(20, width or 80)
 
     def row_starts(self) -> List[int]:
         """Screen row where each line of the text starts.
 
         Long lines wrap, so a line number is not a scroll position. The rows are
-        counted once per rendering and reused while text and width stay the same.
+        counted once per layout and width. A line that fits needs no wrapping,
+        which is most of them, so the count stays cheap.
         """
-        text = self.rendered_text
         width = self.content_width()
-        key = (len(text), width)
+        key = (id(self._layout), width)
         if self._rows_key == key:
             return self._row_starts
 
-        console = RichConsole(width=width)
-        starts = []
-        row = 0
-        for line in text.split("\n"):
-            starts.append(row)
-            row += max(1, len(RichText(line).wrap(console, width)))
+        layout = self._layout
+        if layout is None:
+            starts, row = [], 0
+        elif width in layout.row_maps:
+            starts, row = layout.row_maps[width]
+        else:
+            starts = []
+            row = 0
+            for line in layout.plain_lines:
+                starts.append(row)
+                row += self._rows_in(line, width)
+            layout.row_maps[width] = (starts, row)
 
         self._rows_key = key
         self._row_starts = starts
+        self._row_total = row
+        self._breaks = {}
+        self._row_cache = {}
+        self._line_cache = None
+        self.virtual_size = Size(width, row)
         return starts
+
+    @staticmethod
+    def _rows_in(line: str, width: int) -> int:
+        """How many screen rows one text line takes"""
+        if len(line) <= width and (line.isascii() or cell_len(line) <= width):
+            return 1
+        return len(divide_line(line, width, fold=True)) + 1
+
+    def _line_breaks(self, line: int, width: int) -> List[int]:
+        """Where each screen row of a text line starts, as character offsets"""
+        breaks = self._breaks.get(line)
+        if breaks is None:
+            text = self._layout.plain_lines[line]
+            if self._rows_in(text, width) == 1:
+                breaks = [0]
+            else:
+                breaks = [0, *divide_line(text, width, fold=True)]
+            self._breaks[line] = breaks
+        return breaks
 
     def row_of_line(self, line: int) -> int:
         """Screen row where a text line starts"""
@@ -1275,35 +1359,34 @@ class ThreadView(ScrollableContainer):
         return starts[max(0, min(line, len(starts) - 1))]
 
     def row_of_offset(self, char_pos: int) -> int:
-        """Screen row holding this character of the text.
-
-        Words are not cut in half when a line wraps, so the row inside a long
-        line is found by wrapping that one line, not by dividing the column.
-        """
-        text = self.rendered_text
-        line_number = text.count("\n", 0, char_pos)
-        line_start = text.rfind("\n", 0, char_pos) + 1
-        line_end = text.find("\n", char_pos)
-        line = text[line_start : line_end if line_end != -1 else len(text)]
-        column = char_pos - line_start
-
-        row = self.row_of_line(line_number)
-        width = self.content_width()
-        pieces = RichText(line).wrap(RichConsole(width=width), width)
-
-        used = 0
-        for offset, piece in enumerate(pieces):
-            used += len(piece.plain)
-            if column < used:
-                return row + offset
-            used += 1  # the space the wrap swallowed
-        return row + max(0, len(pieces) - 1)
+        """Screen row holding this character of the text"""
+        line = self.line_of_offset(char_pos)
+        row = self.row_of_line(line)
+        if not self._layout or line >= len(self._layout.line_offsets):
+            return row
+        column = char_pos - self._layout.line_offsets[line]
+        breaks = self._line_breaks(line, self.content_width())
+        return row + max(0, bisect.bisect_right(breaks, column) - 1)
 
     def line_of_offset(self, char_pos: int) -> int:
-        return self.rendered_text.count("\n", 0, char_pos)
+        if not self._layout or not self._layout.line_offsets:
+            return 0
+        return max(0, bisect.bisect_right(self._layout.line_offsets, char_pos) - 1)
 
     def line_count(self) -> int:
         return len(self.row_starts())
+
+    def on_focus(self, event):
+        """The cursor is drawn brighter while the pane has focus"""
+        self._refresh_line(self.cursor_line)
+
+    def on_blur(self, event):
+        self._refresh_line(self.cursor_line)
+
+    def on_resize(self, event):
+        """A new width wraps lines differently, so rows are counted again"""
+        self.row_starts()
+        self.refresh()
 
     # --------------------------------------------------------------- cursor
 
@@ -1315,10 +1398,38 @@ class ThreadView(ScrollableContainer):
         last = max(0, self.line_count() - 1)
         line = max(0, min(line, last))
         if line != self.cursor_line:
+            old = self.cursor_line
             self.cursor_line = line
-            self.redraw()
+            # Only the gutter of the two lines changes
+            self._refresh_line(old)
+            self._refresh_line(line)
         if scroll:
             self.scroll_cursor_into_view()
+
+    def _refresh_line(self, line: int):
+        """Draw the first screen row of a text line again"""
+        y = self.row_of_line(line) - self.scroll_offset.y
+        if 0 <= y < self.size.height:
+            self.refresh(Region(0, y, self.size.width, 1))
+
+    def jump_heading(self, delta: int):
+        """Put the cursor on the next (1) or previous (-1) User/Assistant heading"""
+        # A turn's region starts with the blank line above its heading
+        headings = sorted(
+            first + 1
+            for first, _, key, _ in self.block_regions
+            if isinstance(key, tuple) and key[0] == "turn"
+        )
+        if delta > 0:
+            target = next((h for h in headings if h > self.cursor_line), None)
+        else:
+            target = next((h for h in reversed(headings) if h < self.cursor_line), None)
+        if target is None:
+            return
+        self.set_cursor(target, scroll=False)
+        # The heading goes near the top, so the turn below it is in view
+        row = self.row_of_line(target)
+        self.scroll_to(0, max(0, row - CURSOR_MARGIN), animate=False, immediate=True)
 
     def scroll_cursor_into_view(self):
         """Keep a few lines of context above and below the cursor"""
@@ -1326,14 +1437,14 @@ class ThreadView(ScrollableContainer):
 
     def scroll_row_into_view(self, row: int):
         """Scroll just enough to put a screen row in view"""
-        top = int(self.scroll_y)
+        top = self.scroll_offset.y
         height = max(1, self.size.height)
         margin = min(CURSOR_MARGIN, max(0, height // 2 - 1))
 
         if row < top + margin:
-            self.scroll_to(0, max(0, row - margin), animate=False)
+            self.scroll_to(0, max(0, row - margin), animate=False, immediate=True)
         elif row > top + height - 1 - margin:
-            self.scroll_to(0, max(0, row - height + 1 + margin), animate=False)
+            self.scroll_to(0, max(0, row - height + 1 + margin), animate=False, immediate=True)
 
     def cursor_block(self, roles=None):
         """(fold key, role) the cursor sits in, or None.
@@ -1369,6 +1480,37 @@ class ThreadView(ScrollableContainer):
         self.scroll_cursor_into_view()
         return result
 
+    def fold_marker_line(self, first: int, last: int) -> Optional[int]:
+        """The line of a region that carries its open/closed marker"""
+        lines = self._layout.plain_lines if self._layout else []
+        for line in range(first, min(last, len(lines) - 1) + 1):
+            if lines[line].startswith((FOLD_OPEN, FOLD_CLOSED)):
+                return line
+        return None
+
+    def set_cursor_fold(self, roles, want_open: bool) -> Optional[str]:
+        """Open (or close) the nearest closed (or open) block around the cursor.
+
+        Regions are tried from the innermost out, so a closed step inside an
+        open chain lets Ctrl+Left close the chain.
+        """
+        marker = FOLD_CLOSED if want_open else FOLD_OPEN
+        lines = self._layout.plain_lines if self._layout else []
+        around = sorted(
+            (r for r in self.block_regions
+             if r[0] <= self.cursor_line <= r[1] and r[3] in roles),
+            key=lambda r: r[1] - r[0],
+        )
+        for first, last, key, _role in around:
+            line = self.fold_marker_line(first, last)
+            if line is None or not lines[line].startswith(marker):
+                continue
+            self.expanded_blocks ^= {key}
+            self.redraw()
+            self.set_cursor(min(line, self.line_count() - 1))
+            return "expanded" if want_open else "collapsed"
+        return None
+
     # ---------------------------------------------------------- scroll keys
 
     def action_scroll_up(self):
@@ -1389,20 +1531,10 @@ class ThreadView(ScrollableContainer):
 
     # --------------------------------------------------------------- render
 
-    def compose(self):
-        """Compose the widget"""
-        yield ThreadContent("", markup=True, id="thread-content")
-
-    def on_mount(self):
-        """Called when widget is mounted"""
-        if self._pending_update:
-            self._do_update_session(self._pending_update, user_only=False)
-            self._pending_update = None
-
     def update_session(
         self,
         session: Session,
-        user_only: bool = False,
+        collapse: bool = False,
         highlight_term: str = "",
         current_match=None,
     ):
@@ -1411,57 +1543,180 @@ class ThreadView(ScrollableContainer):
             # A different session starts at the top, with nothing unfolded
             self.cursor_line = 0
             self.expanded_blocks = set()
+            self.scroll_to(0, 0, animate=False, immediate=True)
 
-        state = (
-            session.session_id,
-            user_only,
-            highlight_term,
-            current_match,
-            frozenset(self.expanded_blocks),
-            self.cursor_line,
-        )
-        if state == self._rendered_state:
+        self._last_args = (session, collapse, highlight_term, current_match)
+        self.current_session = session
+        self._set_layout(session, collapse, highlight_term)
+        self._set_highlight(highlight_term, current_match)
+
+    def _set_layout(self, session: Session, collapse: bool, highlight_term: str):
+        """Lay the thread out, or take the layout from the cache"""
+        key = self._layout_cache_key(session, collapse, highlight_term)
+        if key == self._layout_key:
             return
 
-        self._rendered_state = state
-        self._last_args = (session, user_only, highlight_term, current_match)
-        self.current_session = session
-        try:
-            self._do_update_session(session, user_only, highlight_term, current_match)
-        except Exception:
-            # Widget not mounted yet, store for later
-            self._pending_update = session
+        layout = self.cached_layout(session, collapse, highlight_term)
+        self._layout_key = key
+        self._layout = layout
+        self.rendered_text = layout.text()
+        self.block_regions = layout.regions
+        self._rows_key = None
+        self.row_starts()
+        self.refresh()
+
+    def _layout_cache_key(self, session: Session, collapse: bool, highlight_term: str):
+        return (
+            session.session_id,
+            session.tag,
+            collapse,
+            highlight_term.lower(),
+            frozenset(self.expanded_blocks),
+        )
+
+    def cached_layout(
+        self, session: Session, collapse: bool = False, highlight_term: str = ""
+    ) -> ThreadBuilder:
+        """The thread as the pane lays it out, built once and then reused"""
+        key = self._layout_cache_key(session, collapse, highlight_term)
+        layout = self._layouts.pop(key, None)
+        if layout is None:
+            layout = self.build(session, collapse=collapse, highlight_term=highlight_term)
+        # Most recent last; the oldest goes first when the cache is full
+        self._layouts[key] = layout
+        while len(self._layouts) > LAYOUT_CACHE_SIZE:
+            self._layouts.pop(next(iter(self._layouts)))
+        return layout
+
+    def _set_highlight(self, highlight_term: str, current_match):
+        """Change what is highlighted; only the visible rows are drawn again"""
+        if (highlight_term, current_match) == (self._highlight_term, self._current_match):
+            return
+        self._highlight_term = highlight_term
+        self._highlight_re = (
+            re.compile(re.escape(highlight_term), re.IGNORECASE) if highlight_term else None
+        )
+        self._current_match = current_match
+        self._row_cache = {}
+        self._line_cache = None
+        self.refresh()
+
+    def reset_agent_turns(self):
+        """Forget agent turns opened or folded one by one, so 'u' acts on all"""
+        if self._layout is not None:
+            self.expanded_blocks -= self._layout.agent_turns
+
+    def forget_session(self, session: Session):
+        """Drop cached layouts of a session, e.g. after it was deleted"""
+        for key in [k for k in self._layouts if k[0] == session.session_id]:
+            del self._layouts[key]
 
     def redraw(self):
-        """Draw again after the cursor moved or a block was folded"""
+        """Draw again after a block was folded or opened"""
         if self._last_args is None:
             return
-        self._rendered_state = None
         self.update_session(*self._last_args)
 
     def clear_content(self):
         """Empty the view, e.g. when a search returns no sessions"""
         self.current_session = None
-        self._pending_update = None
-        self._rendered_state = None
         self._last_args = None
         self.rendered_text = ""
         self.block_regions = []
         self.cursor_line = 0
-        self._rows_key = None
         self._layout_key = None
         self._layout = None
-        try:
-            self.query_one("#thread-content", ThreadContent).update("")
-        except Exception:
-            pass
+        self._rows_key = None
+        self.row_starts()
+        self.refresh()
+
+    def render_line(self, y: int) -> Strip:
+        """Draw one screen row"""
+        width = self.content_width()
+        row = self.scroll_offset.y + y
+        starts = self.row_starts()
+        if not starts or row >= self._row_total:
+            return Strip.blank(width, self.rich_style)
+
+        line = bisect.bisect_right(starts, row) - 1
+        return self._row_strip(line, row - starts[line], width)
+
+    def _row_strip(self, line: int, part: int, width: int) -> Strip:
+        """One wrapped row of a text line, styled and ready to draw"""
+        selection = self.text_selection
+        key = (line, part, width, line == self.cursor_line, self.has_focus)
+        if selection is None:
+            cached = self._row_cache.get(key)
+            if cached is not None:
+                return cached
+
+        breaks = self._line_breaks(line, width)
+        start = breaks[part]
+        end = breaks[part + 1] if part + 1 < len(breaks) else None
+        line_key = (line, line == self.cursor_line, self.has_focus, selection)
+        if self._line_cache is not None and self._line_cache[0] == line_key:
+            text = self._line_cache[1]
+        else:
+            text = self._styled_line(line, selection)
+            self._line_cache = (line_key, text)
+        piece = text[start:end] if (start or end is not None) else text
+
+        strip = Strip(list(piece.render(self.app.console)))
+        strip = strip.crop_extend(0, width, self.rich_style).apply_style(self.rich_style)
+        # Mouse selection reads text positions from these offsets
+        strip = strip.apply_offsets(start, line)
+
+        if selection is None:
+            if len(self._row_cache) >= ROW_CACHE_SIZE:
+                self._row_cache = {}
+            self._row_cache[key] = strip
+        return strip
+
+    def _styled_line(self, line: int, selection) -> RichText:
+        """One text line with its styles, cursor, highlights and selection"""
+        layout = self._layout
+        text = RichText(end="", no_wrap=True)
+        for piece, style in layout.lines[line]:
+            text.append(piece, style or None)
+
+        if line == self.cursor_line:
+            style = CURSOR_STYLE if self.has_focus else CURSOR_STYLE_IDLE
+            text.stylize(style, 0, len(GUTTER_BLANK))
+
+        if self._highlight_re is not None:
+            for match in self._highlight_re.finditer(text.plain):
+                text.stylize("reverse yellow", match.start(), match.end())
+            if self._current_match:
+                # The match you are standing on stands out from the rest
+                line_start = layout.line_offsets[line]
+                start, end = self._current_match
+                start, end = start - line_start, end - line_start
+                if end > 0 and start < len(text.plain):
+                    text.stylize(CURRENT_MATCH_STYLE, max(0, start), end)
+
+        if selection is not None:
+            span = selection.get_span(line)
+            if span is not None:
+                start, end = span
+                if end == -1:
+                    end = len(text.plain)
+                style = self.screen.get_component_rich_style("screen--selection")
+                text.stylize(style, start, end)
+        return text
+
+    def get_selection(self, selection) -> Optional[tuple]:
+        """The text under a mouse selection"""
+        return selection.extract(self.rendered_text), "\n"
+
+    def selection_updated(self, selection) -> None:
+        self.refresh()
 
     # ---------------------------------------------------------------- build
 
     def build(
         self,
         session: Session,
-        user_only: bool = False,
+        collapse: bool = False,
         highlight_term: str = "",
         gutter: bool = True,
         expand_everything: bool = False,
@@ -1472,8 +1727,6 @@ class ThreadView(ScrollableContainer):
         found by search is always a match that is on screen.
         """
         blocks = session.load_blocks()
-        if user_only:
-            blocks = [b for b in blocks if b.get("role") == "user"]
 
         term = highlight_term.lower() if highlight_term else ""
         out = ThreadBuilder(gutter=gutter)
@@ -1490,41 +1743,45 @@ class ThreadView(ScrollableContainer):
             return out
 
         for first, last in _runs(blocks):
-            self._add_run(out, blocks, first, last, term, expand_everything)
+            self._add_run(out, blocks, first, last, term, expand_everything, collapse)
 
         return out
 
-    def _add_run(self, out, blocks, first, last, term, expand_everything):
-        """One speaker's turn: a user message, or everything the agent did"""
+    def _add_run(self, out, blocks, first, last, term, expand_everything, collapse):
+        """One speaker's turn: a user message, or everything the agent did.
+
+        Every turn folds to its heading line with 'o'. Agent turns start folded
+        while 'u' is on; 'o' flips a turn away from that default. A turn holding
+        the search term is always open, so every match is on screen.
+        """
         role = blocks[first].get("role", "unknown")
         heading = ROLE_HEADINGS.get(role, role.title())
+        is_agent = heading == ROLE_HEADINGS["assistant"]
+        key = ("turn", first)
+        if is_agent:
+            out.agent_turns.add(key)
 
-        if heading != ROLE_HEADINGS["assistant"]:
-            self._add_heading(out, heading)
-            with out.region(first, role):
+        folded = (collapse and is_agent) != (key in self.expanded_blocks)
+        if folded and not expand_everything and not self._run_holds(
+            blocks, first, last, -1, term
+        ):
+            with out.region(key, "turn"):
+                self._add_heading(out, heading, FOLD_CLOSED)
+            return
+
+        with out.region(key, "turn"):
+            self._add_heading(out, heading, FOLD_OPEN)
+            if not is_agent:
                 texts = [blocks[i].get("content", "") for i in range(first, last + 1)]
                 out.add_lines("\n\n".join(texts))
                 out.add_lines("")
-            return
+                return
 
-        # The agent's turn. Its answer is the last thing it wrote; everything
-        # before that is working: thinking, tool calls, tool results and the
-        # short notes between them. The working part is folded away by default.
-        answer = _answer_index(blocks, first, last)
-        key = ("turn", first)
-        has_work = _run_has_work(blocks, first, last, answer)
-        show_work = has_work and (
-            expand_everything
-            or key in self.expanded_blocks
-            or self._run_holds(blocks, first, last, answer, term)
-        )
-        # A turn where the agent only answered hides nothing, so it is not
-        # marked and 'o' has nothing to do there.
-        marker = (FOLD_OPEN if show_work else FOLD_CLOSED) if has_work else ""
-
-        with out.region(key, "turn" if has_work else "answer"):
-            self._add_heading(out, heading, marker)
-
+            # The agent's turn. Its answer is the last thing it wrote; before
+            # that is the work: thinking, tool calls, tool results and short
+            # notes. Each run of tool steps is one line until it is opened.
+            answer = _answer_index(blocks, first, last)
+            show_work = _run_has_work(blocks, first, last, answer)
             pieces = self._run_pieces(
                 blocks, first, last, answer, term, expand_everything, show_work
             )
@@ -1539,7 +1796,7 @@ class ThreadView(ScrollableContainer):
                 piece(out)
 
     def _run_holds(self, blocks, first, last, answer, term) -> bool:
-        """Is the search term hiding in the working part of this turn?"""
+        """Is the search term in this turn, apart from block `answer` (-1: none)?"""
         if not term:
             return False
         return any(
@@ -1639,12 +1896,13 @@ class ThreadView(ScrollableContainer):
             return draw
 
         def draw(out):
-            # The header stays when the chain is open, so it can be closed again
+            # The header stays when the chain is open, so it can be closed again.
+            # The region holds the steps too, so Ctrl+Left from a step finds it.
             with out.region(key, "chain"):
                 out.add_lines(label, CHAIN_STYLE, marker=FOLD_OPEN)
-            for i in steps:
-                with out.region(i, blocks[i].get("role")):
-                    self._add_foldable(out, blocks[i], i, term, expand_everything)
+                for i in steps:
+                    with out.region(i, blocks[i].get("role")):
+                        self._add_foldable(out, blocks[i], i, term, expand_everything)
 
         return draw
 
@@ -1681,59 +1939,18 @@ class ThreadView(ScrollableContainer):
     def build_text(
         self,
         session: Session,
-        user_only: bool = False,
+        collapse: bool = False,
         highlight_term: str = "",
     ) -> str:
         """The exact text the pane shows"""
-        return self.build(session, user_only=user_only, highlight_term=highlight_term).text()
+        return self.cached_layout(session, collapse, highlight_term).text()
 
-    def export_text(self, session: Session, full: bool = False, user_only: bool = False) -> str:
+    def export_text(self, session: Session, full: bool = False, collapse: bool = False) -> str:
         """Thread text for a file or the clipboard: no cursor gutter"""
         return self.build(
-            session, user_only=user_only, gutter=False, expand_everything=full
+            session, collapse=collapse, gutter=False, expand_everything=full
         ).text()
 
-    def _do_update_session(
-        self,
-        session: Session,
-        user_only: bool = False,
-        highlight_term: str = "",
-        current_match=None,
-    ):
-        """Internal method to update the session view"""
-        # Moving the cursor changes only which gutter is lit, so the layout is
-        # kept and reused. Rebuilding it on every keypress was far too slow.
-        key = (
-            session.session_id,
-            user_only,
-            highlight_term,
-            frozenset(self.expanded_blocks),
-        )
-        if key != self._layout_key:
-            built = self.build(session, user_only=user_only, highlight_term=highlight_term)
-            self._layout_key = key
-            self._layout = built
-            self.rendered_text = built.text()
-            self.block_regions = built.regions
-            self._rows_key = None
-
-        built = self._layout
-        rendered = RichText()
-        for piece, style in built.pieces:
-            rendered.append(piece, style or None)
-
-        if 0 <= self.cursor_line < len(built.line_offsets):
-            start = built.line_offsets[self.cursor_line]
-            rendered.stylize(CURSOR_STYLE, start, start + len(GUTTER_BLANK))
-
-        if highlight_term:
-            rendered.highlight_regex(f"(?i){re.escape(highlight_term)}", style="reverse yellow")
-            if current_match:
-                # The match you are standing on stands out from the rest
-                start, end = current_match
-                rendered.stylize(CURRENT_MATCH_STYLE, start, end)
-
-        self.query_one("#thread-content", ThreadContent).update(rendered)
 
 class HelpScreen(ModalScreen):
     """Modal screen showing keyboard shortcuts"""
@@ -1797,11 +2014,27 @@ class ClodApp(App):
 
     #session-list {
         width: 30%;
-        border-right: solid $primary;
     }
 
     #thread-view {
         width: 70%;
+    }
+
+    /* The focused pane has a bright border; the other one is quiet */
+    #session-list, #thread-view {
+        border: round $panel-lighten-2;
+        border-title-color: $text-muted;
+    }
+
+    #session-list:focus, #thread-view:focus {
+        border: round $accent;
+        border-title-color: $accent;
+        border-title-style: bold;
+    }
+
+    #session-list > ListItem.-highlight {
+        background: $panel-lighten-2;
+        text-style: none;
     }
 
     #session-list:focus > ListItem.-highlight {
@@ -1809,8 +2042,28 @@ class ClodApp(App):
         text-style: bold;
     }
 
-    #session-list > ListItem.-highlight {
-        background: $accent;
+    #bottom-bar {
+        dock: bottom;
+        height: 1;
+    }
+
+    #bottom-bar Footer {
+        dock: none;
+        width: 1fr;
+    }
+
+    #status {
+        width: auto;
+        max-width: 60%;
+        height: 1;
+        padding: 0 1;
+        background: $footer-background;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    #status.-warning {
+        color: $warning;
         text-style: bold;
     }
 
@@ -1843,6 +2096,47 @@ class ClodApp(App):
     BINDINGS = APP_BINDINGS
 
 
+    def notify(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        severity="information",
+        timeout: Optional[float] = None,
+        markup: bool = True,
+    ) -> None:
+        """Show a message at the right of the shortcut bar instead of a popup.
+
+        Errors and messages of several lines still pop up: they must not be
+        missed, and one bar line cannot hold them.
+        """
+        if severity == "error" or "\n" in message:
+            super().notify(
+                message, title=title, severity=severity, timeout=timeout, markup=markup
+            )
+            return
+        try:
+            status = self.query_one("#status", Static)
+        except Exception:
+            # Not mounted yet
+            super().notify(
+                message, title=title, severity=severity, timeout=timeout, markup=markup
+            )
+            return
+
+        status.update(RichText(message))
+        status.set_class(severity == "warning", "-warning")
+        if self._status_timer is not None:
+            self._status_timer.stop()
+        self._status_timer = self.set_timer(STATUS_SECONDS, self._clear_status)
+
+    def _clear_status(self):
+        self._status_timer = None
+        try:
+            self.query_one("#status", Static).update("")
+        except Exception:
+            pass
+
     def check_action(self, action: str, parameters) -> bool | None:
         """Disable app actions when a modal is active."""
         if any(isinstance(s, ModalScreen) for s in self.screen_stack):
@@ -1858,12 +2152,15 @@ class ClodApp(App):
         self.session_manager = session_manager
         self.session_list: Optional[SessionList] = None
         self.thread_view: Optional[ThreadView] = None
-        self.user_only_mode: bool = False
+        self.collapse_mode: bool = False
         self.search_query: str = ""
         # None = no search active; a list (even empty) = search results
         self.filtered_sessions: Optional[List[Session]] = None
         self.initial_session_number: Optional[int] = initial_session_number
         self._last_g_press: Optional[float] = None  # Track double g press
+        self._status_timer = None  # Clears the message in the bottom bar
+        # Last j/k press: (direction, time, thread cursor before it)
+        self._last_vim_press = None
         # Thread search state
         self._thread_search_term: str = ""
         self._thread_search_matches: List[int] = []  # Character positions of matches
@@ -1884,13 +2181,18 @@ class ClodApp(App):
             yield SessionList(self.session_manager, id="session-list")
             yield ThreadView(self.session_manager, id="thread-view")
 
-        yield Footer()
+        # Shortcuts on the left, the latest message on the right
+        with Horizontal(id="bottom-bar"):
+            yield Footer()
+            yield Static("", id="status", markup=False)
 
     def on_mount(self):
         """Called when app is mounted"""
         # Get references to widgets after they're mounted
         self.session_list = self.query_one("#session-list", SessionList)
         self.thread_view = self.query_one("#thread-view", ThreadView)
+        self.session_list.border_title = "Sessions"
+        self.thread_view.border_title = "Thread"
 
         # Set initial focus to session list
         self.set_focus(self.session_list)
@@ -2019,6 +2321,35 @@ class ClodApp(App):
             # Delegate to thread view's scroll action
             self.thread_view.action_scroll_down()
 
+    def action_vim_down(self):
+        """j: one line down; j then n in the thread: next heading"""
+        self._vim_step(1)
+
+    def action_vim_up(self):
+        """k: one line up; k then n in the thread: previous heading"""
+        self._vim_step(-1)
+
+    def _vim_step(self, delta: int):
+        cursor = self.thread_view.cursor_line if self._thread_has_focus() else None
+        self._last_vim_press = (delta, time.monotonic(), cursor)
+        if delta > 0:
+            self.action_move_down()
+        else:
+            self.action_move_up()
+
+    def _vim_heading_chord(self) -> bool:
+        """n right after j/k in the thread: jump to the next/previous heading"""
+        last = self._last_vim_press
+        self._last_vim_press = None
+        if last is None or last[2] is None or not self._thread_has_focus():
+            return False
+        if time.monotonic() - last[1] >= CHORD_SECONDS:
+            return False
+        # j/k already moved one line; jump from where it started
+        self.thread_view.set_cursor(last[2], scroll=False)
+        self.thread_view.jump_heading(last[0])
+        return True
+
     def action_page_up(self):
         """Scroll in the active pane"""
         focused = self.focused
@@ -2074,10 +2405,10 @@ class ClodApp(App):
                     if session and self.thread_view is not None:
                         self._show_session(session)
             elif focused == self.thread_view:
-                # Scroll to top of thread
+                # Cursor to the first line, and the view to the very top
                 if self.thread_view is not None:
-                    # Scroll to the beginning
-                    self.thread_view.scroll_to(0, 0, animate=False)
+                    self.thread_view.set_cursor(0)
+                    self.thread_view.scroll_to(0, 0, animate=False, immediate=True)
 
             self._last_g_press = None  # Reset
         else:
@@ -2096,78 +2427,9 @@ class ClodApp(App):
                 if session and self.thread_view is not None:
                     self._show_session(session)
         elif focused == self.thread_view:
-            # Scroll to absolute bottom of thread
-            if self.thread_view is not None:
-                try:
-                    # Get the content widget to find its dimensions
-                    content_widget = self.thread_view.query_one("#thread-content", ThreadContent)
-                    if content_widget:
-                        # Get the content region to find its height
-                        content_region = content_widget.region
-                        if content_region:
-                            # Get the viewport height
-                            viewport_height = self.thread_view.size.height
-                            # Calculate maximum scroll position
-                            # Max scroll = content height - viewport height
-                            max_scroll_y = max(0, content_region.height - viewport_height)
-
-                            # Scroll directly to the bottom
-                            try:
-                                # Try to scroll to the calculated position
-                                self.thread_view.scroll_to(0, max_scroll_y, animate=False)
-                            except Exception:
-                                # Fallback: scroll to a very large y value
-                                self.thread_view.scroll_to(0, 999999, animate=False)
-                        else:
-                            # Content not rendered yet, use fallback
-                            self._scroll_to_bottom_fallback()
-                    else:
-                        # Content widget not found, use fallback
-                        self._scroll_to_bottom_fallback()
-                except Exception:
-                    # Use fallback method
-                    self._scroll_to_bottom_fallback()
-
-    def _scroll_to_bottom_fallback(self):
-        """Fallback method to scroll to bottom by repeatedly scrolling"""
-        if self.thread_view is None:
-            return
-        try:
-            # Keep scrolling down until we can't scroll anymore
-            last_y = None
-            no_change_count = 0
-            for _ in range(2000):  # Max iterations
-                try:
-                    # Get current scroll position
-                    try:
-                        _ = self.thread_view.scroll_offset.y
-                    except Exception as e:
-                        _debug_log(f"Failed to get scroll offset: {e}")
-
-                    # Scroll one line down (smallest increment)
-                    self.thread_view.scroll_down(animate=False)
-
-                    # Get new scroll position
-                    try:
-                        new_y = self.thread_view.scroll_offset.y
-                    except Exception:
-                        new_y = getattr(self.thread_view, "scroll_y", 0)
-
-                    # If scroll position didn't change, count consecutive no-changes
-                    if last_y is not None and new_y == last_y:
-                        no_change_count += 1
-                        # If we haven't changed for 10 iterations, we're at the bottom
-                        if no_change_count >= 10:
-                            break
-                    else:
-                        no_change_count = 0
-
-                    last_y = new_y
-                except Exception as e:
-                    _debug_log(f"Scroll iteration error: {e}")
-                    break
-        except Exception as e:
-            _debug_log(f"Scroll to bottom fallback error: {e}")
+            # Cursor to the last line, and the view to the very bottom
+            self.thread_view.set_cursor(self.thread_view.line_count() - 1)
+            self.thread_view.scroll_end(animate=False, immediate=True)
 
     def action_tag_session(self):
         """Tag the current session"""
@@ -2226,7 +2488,53 @@ class ClodApp(App):
         if not session:
             return
 
-        # Get project directory - use the session's project path
+        # Exit the app and return session info for launching claude
+        self.exit(
+            result={"project_dir": self._project_dir(session), "session_id": session.session_id}
+        )
+
+    def action_fork_session(self):
+        """f: ask for an optional name, then fork the selected session"""
+        if self.session_list is None or not self.session_list.get_selected_session():
+            return
+
+        class ForkNameScreen(ModalScreen):
+            def compose(self):
+                yield EscapableInput(
+                    placeholder="Name for the fork (empty: no name, ESC: cancel)",
+                    id="fork-name-input",
+                )
+
+            def on_mount(self):
+                self.query_one("#fork-name-input", EscapableInput).focus()
+
+            def on_input_submitted(self, event: Input.Submitted):
+                self.dismiss(event.value.strip())
+
+        def handle_name(name):
+            if name is not None:
+                self._fork_selected_session(name)
+
+        self.push_screen(ForkNameScreen(), handle_name)
+
+    def _fork_selected_session(self, name: str):
+        """:fork [name] - continue the selected session as a new one"""
+        session = self.session_list.get_selected_session() if self.session_list else None
+        if not session:
+            self.notify("No session selected", title="Fork", severity="warning", timeout=2)
+            return
+        self.exit(
+            result={
+                "action": "fork",
+                "project_dir": self._project_dir(session),
+                "session_id": session.session_id,
+                "name": name,
+            }
+        )
+
+    @staticmethod
+    def _project_dir(session: Session) -> str:
+        """The directory to start claude in for this session"""
         project_dir = session.project_path
 
         # Ensure it's a directory (not a file)
@@ -2241,9 +2549,7 @@ class ClodApp(App):
             project_dir = os.path.dirname(project_dir)
             if not os.path.isdir(project_dir):
                 project_dir = os.path.expanduser("~")
-
-        # Exit the app and return session info for launching claude
-        self.exit(result={"project_dir": project_dir, "session_id": session.session_id})
+        return project_dir
 
     def action_copy_thread(self):
         """Copy current thread content to clipboard as markdown"""
@@ -2255,7 +2561,7 @@ class ClodApp(App):
             return
 
         # The same text the pane shows, without the cursor gutter
-        markdown_content = self.thread_view.export_text(session, user_only=self.user_only_mode)
+        markdown_content = self.thread_view.export_text(session, collapse=self.collapse_mode)
 
         # Copy to clipboard
         try:
@@ -2454,6 +2760,8 @@ class ClodApp(App):
         def handle_delete(confirmed: bool):
             if confirmed:
                 if self.session_manager.delete_session(session.session_id):
+                    if self.thread_view is not None:
+                        self.thread_view.forget_session(session)
                     filtered = self._get_filtered_sessions()
                     # Calculate the new index (same position, or last if we deleted the last one)
                     new_index = 0
@@ -2471,13 +2779,7 @@ class ClodApp(App):
                     else:
                         # No sessions left, clear thread view
                         if self.thread_view is not None:
-                            from rich.markdown import Markdown
-
-                            empty_content = Markdown("# No Sessions\n\nNo sessions available.")
-                            content_widget = self.thread_view.query_one(
-                                "#thread-content", ThreadContent
-                            )
-                            content_widget.update(empty_content)
+                            self.thread_view.clear_content()
                     self.notify(
                         f"Session deleted: {session.session_id[:8]}",
                         title="Deleted",
@@ -2495,8 +2797,10 @@ class ClodApp(App):
         self.push_screen(DeleteConfirmScreen(session), handle_delete)
 
     def action_toggle_user_only(self):
-        """Toggle showing only user messages in thread view"""
-        self.user_only_mode = not self.user_only_mode
+        """Fold every agent turn to its heading line, or show them again"""
+        self.collapse_mode = not self.collapse_mode
+        if self.thread_view is not None:
+            self.thread_view.reset_agent_turns()
 
         # Update thread view with current filter state
         if self.session_list is not None and self.thread_view is not None:
@@ -2505,14 +2809,41 @@ class ClodApp(App):
                 self._show_session(session)
 
         # Show notification
-        mode_text = "User messages only" if self.user_only_mode else "All messages"
-        self.notify(
-            f"Filter: {mode_text}", title="Filter Toggled", severity="information", timeout=2
-        )
+        mode_text = "Agent turns folded" if self.collapse_mode else "Agent turns shown"
+        self.notify(mode_text, title="Thread", severity="information", timeout=2)
 
     def action_toggle_tool_output(self):
         """Open or close the chain or the single step the cursor sits in"""
         self._toggle_block(FOLD_ROLES, "foldable line")
+
+    def action_next_heading(self):
+        """Ctrl+Down: same as j then n"""
+        if self._thread_has_focus():
+            self.thread_view.jump_heading(1)
+
+    def action_prev_heading(self):
+        """Ctrl+Up: same as k then n"""
+        if self._thread_has_focus():
+            self.thread_view.jump_heading(-1)
+
+    def action_fold_open(self):
+        """Ctrl+Right: open the closed block at the cursor"""
+        self._set_fold(True)
+
+    def action_fold_close(self):
+        """Ctrl+Left: close the nearest open block around the cursor"""
+        self._set_fold(False)
+
+    def _set_fold(self, want_open: bool):
+        if not self._thread_has_focus():
+            return
+        result = self.thread_view.set_cursor_fold(FOLD_ROLES, want_open)
+        if result is None:
+            state = "closed" if want_open else "open"
+            self.notify(f"Nothing {state} here", title="Thread", severity="warning", timeout=2)
+            return
+        self._refind_matches()
+        self.notify(f"Block {result}", title="Thread", severity="information", timeout=2)
 
     def _toggle_block(self, roles, what: str):
         """Fold or unfold the block under the thread cursor"""
@@ -2639,7 +2970,7 @@ class ClodApp(App):
             return
         self.thread_view.update_session(
             session,
-            user_only=self.user_only_mode,
+            collapse=self.collapse_mode,
             highlight_term=self._highlight_term(),
             current_match=self._current_match_span(),
         )
@@ -2655,7 +2986,7 @@ class ClodApp(App):
 
         return self.thread_view.build_text(
             session,
-            user_only=self.user_only_mode,
+            collapse=self.collapse_mode,
             highlight_term=self._highlight_term(),
         )
 
@@ -2735,6 +3066,8 @@ class ClodApp(App):
 
     def action_search_next(self):
         """Jump to next search match in thread"""
+        if self._vim_heading_chord():
+            return
         if not self._thread_search_matches:
             self.notify("No search active", title="Search", severity="warning", timeout=2)
             return
@@ -2979,6 +3312,15 @@ class ClodApp(App):
 
         if command in ("export", "e"):
             self.action_export_session()
+            return
+
+        if command in ("restore", "r"):
+            self.action_copy_session_command()
+            return
+
+        if command == "fork" or command.startswith("fork "):
+            # The name keeps its case, so it is cut from what was typed
+            self._fork_selected_session(value.strip()[len("fork"):].strip())
             return
 
         if command in ("export full", "export-full", "ef"):
@@ -3242,6 +3584,27 @@ def create_tagged_session(tag: str, temp: bool = False):
         os.execvpe("claude", ["claude", "--resume", session_id], env)
 
 
+def fork_session(project_dir: str, session_id: str, name: str):
+    """Start claude on a copy of a session, under a new id and an optional name.
+
+    The new id is chosen here, so the name can be written as a clod tag
+    once claude has created the session file.
+    """
+    new_id = str(uuid.uuid4())
+    cmd = ["claude", "--resume", session_id, "--fork-session", "--session-id", new_id]
+    if name:
+        cmd += ["--name", name]
+    os.chdir(project_dir)
+    code = subprocess.run(cmd).returncode
+
+    session_file = _find_session_file(new_id)
+    if name and session_file:
+        entry = {"type": "custom-title", "customTitle": name, "sessionId": new_id}
+        with open(session_file, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    sys.exit(code)
+
+
 def main():
     """Main entry point"""
     global DEBUG_ENABLED
@@ -3342,6 +3705,8 @@ def main():
         if result.get("action") == "new_session":
             # Create a new tagged session
             create_tagged_session(result["tag"])
+        elif result.get("action") == "fork":
+            fork_session(result["project_dir"], result["session_id"], result["name"])
         elif "session_id" in result:
             # Resume an existing session
             project_dir = result["project_dir"]

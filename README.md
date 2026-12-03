@@ -16,10 +16,10 @@ clod provides a TUI (Text User Interface) for managing Claude Code CLI sessions.
 - **Search & filter**: Search sessions by content (including tool calls and tool results), tag, project name, or session ID
 - **Thread search**: Search within conversation threads with match highlighting and navigation. Tool blocks holding a match open automatically
 - **Export**: `e` or `:export` writes the conversation; `:export full` adds tool calls and results
+- **Fork**: `f` or `:fork [name]` continues the selected session as a new one (`claude --resume <id> --fork-session`); the name becomes its tag
 - **Copy to clipboard**: Copy entire thread content or yank selected text
 - **Delete sessions**: Remove sessions with confirmation dialog
-- **User-only mode**: Toggle to show only user messages in the thread view
-- **Folding thread**: by default only what the agent answered; open a turn to see its notes and one line per chain of tool steps, then open those
+- **Folding thread**: every User and Assistant turn folds to its heading line with `o`. An open agent turn shows its answer, its notes and one line per chain of tool steps; open a chain, then a step, to read more. `u` folds all agent turns at once
 - **Thread cursor**: a `▸` marks every line that opens, a lit column shows where the cursor is
 - **Resizable panels**: Adjust panel widths with keyboard shortcuts
 - **Vim-style navigation**: `gg`, `G`, `/`, `n`, `N`, `:` command mode
@@ -33,17 +33,19 @@ These are the defaults. See [Configuration](#configuration) to change them.
 ### Navigation
 | Key | Action |
 |-----|--------|
-| `Up/Down` | Navigate session list (left panel) or scroll thread (right panel) |
-| `Left/Right` | Switch focus between panels |
+| `Up/Down`, `k/j` | Navigate session list (left panel) or scroll thread (right panel) |
+| `jn` / `kn` (fast), `Ctrl+Down` / `Ctrl+Up` | Thread: jump to the next / previous User or Assistant heading |
+| `Left/Right`, `h/l` | Switch focus between panels |
 | `Shift+Left/Right` | Resize panels |
-| `PageUp/PageDown` | Page scroll in active panel |
+| `PageUp/PageDown`, `Ctrl+b/Ctrl+f` | Page scroll in active panel |
 | `gg` | Go to top (double press `g`) |
 | `G` | Go to bottom |
 
 ### Session Actions
 | Key | Action |
 |-----|--------|
-| `s` | Start (resume) selected session |
+| `r` | Resume selected session (also `:restore`) |
+| `f` | Fork selected session; asks for a name (empty: no name, ESC: cancel) |
 | `t` | Tag selected session |
 | `d` | Delete selected session |
 | `e` | Export session to markdown file |
@@ -55,7 +57,7 @@ These are the defaults. See [Configuration](#configuration) to change them.
 | `/` | Search mode (filters sessions in left panel, searches text in right panel) |
 | `n` | Next search match |
 | `N` / `p` | Previous search match |
-| `:` | Command mode. A number jumps to a session, or to a line when the thread pane has focus. Commands: `export`, `export full`, `quit`. `TAB` completes |
+| `:` | Command mode. A number jumps to a session, or to a line when the thread pane has focus. Commands: `export`, `export full`, `fork [name]`, `restore` (same as `r`), `quit`. `TAB` completes |
 
 ### Clipboard
 | Key | Action |
@@ -66,8 +68,9 @@ These are the defaults. See [Configuration](#configuration) to change them.
 ### Other
 | Key | Action |
 |-----|--------|
-| `u` | Toggle user-only message filter |
-| `o` | Open/close what the thread cursor is on: an agent turn, a chain, or one step |
+| `u` | Fold every agent turn to its heading line, or show them again |
+| `o` | Open/close what the thread cursor is on: a User or Assistant turn, a chain, or one step |
+| `Ctrl+Right` / `Ctrl+Left` | Open the closed block at the cursor / close the nearest open block around it (step, then chain, then turn) |
 | `Escape` | Cancel/close modal |
 | `q` | Quit |
 
